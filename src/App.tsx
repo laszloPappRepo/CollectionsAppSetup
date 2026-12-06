@@ -1241,6 +1241,7 @@ export default function App() {
   const [folders, setFolders] = useState<Folder[]>(INITIAL_FOLDERS);
   const [items, setItems] = useState<MediaItem[]>(INITIAL_ITEMS);
   const [loaded, setLoaded] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<"loading" | "synced" | "offline" | "saving" | "error">("loading");
   const syncEnabledRef = useRef(false);
   const serverLoadInProgressRef = useRef(true);
   const offlineDirtyRef = useRef(false);
@@ -1275,6 +1276,7 @@ export default function App() {
       serverLoadInProgressRef.current = false;
       const data = serverResult.available ? serverResult.data : null;
       syncEnabledRef.current = serverResult.available;
+      setSyncStatus(serverResult.available ? "synced" : "offline");
       if (data) {
         lastSyncedItemsRef.current = new Map(data.items.map((item) => [item.id, item]));
         lastSyncedMetaRef.current = { types: data.types, folders: data.folders };
@@ -1309,6 +1311,9 @@ export default function App() {
       } else {
         baseSnapshotRef.current = { types: INITIAL_TYPES, folders: INITIAL_FOLDERS, items: INITIAL_ITEMS };
       }
+      if (savedData && savedData === localData && serverResult.available) {
+        runSave(savedData.types, savedData.folders, savedData.items);
+      }
       setLoaded(true);
     };
     void initialize().catch((error) => {
@@ -1330,12 +1335,16 @@ export default function App() {
   const savingRef = useRef(false);
   const pendingSaveRef = useRef<{ types: CollectionType[]; folders: Folder[]; items: MediaItem[] } | null>(null);
   const runSave = useCallback((t: CollectionType[], f: Folder[], i: MediaItem[]) => {
-    if (!syncEnabledRef.current) return;
+    if (!syncEnabledRef.current) {
+      setSyncStatus("offline");
+      return;
+    }
     if (savingRef.current) {
       pendingSaveRef.current = { types: t, folders: f, items: i };
       return;
     }
     savingRef.current = true;
+    setSyncStatus("saving");
     const lastItems = lastSyncedItemsRef.current;
     const lastMeta = lastSyncedMetaRef.current;
     // Editing a single item only replaces that item's entry in `items`
@@ -1352,6 +1361,7 @@ export default function App() {
     saveToServer(t, f, changedItems, deletedIds, syncMeta).then((saved) => {
       if (saved) {
         succeeded = true;
+        setSyncStatus("synced");
         saveRetryCountRef.current = 0;
         offlineDirtyRef.current = false;
         lastSyncedItemsRef.current = new Map(i.map((item) => [item.id, item]));
@@ -1364,6 +1374,7 @@ export default function App() {
         pendingSaveRef.current = null;
         runSave(pending.types, pending.folders, pending.items);
       } else if (!succeeded) {
+        setSyncStatus(syncEnabledRef.current ? "error" : "offline");
         const delay = Math.min(60_000, 1_000 * (2 ** Math.min(saveRetryCountRef.current, 6)));
         saveRetryCountRef.current += 1;
         window.setTimeout(() => {
@@ -1394,6 +1405,7 @@ export default function App() {
         lastSyncedItemsRef.current = new Map(serverData.items.map((item) => [item.id, item]));
         lastSyncedMetaRef.current = { types: serverData.types, folders: serverData.folders };
         syncEnabledRef.current = true;
+        setSyncStatus("synced");
         if (useLocalData) {
           const latest = latestSnapshotRef.current;
           const baseline = startupBaselineRef.current;
@@ -1837,6 +1849,19 @@ export default function App() {
             <button className="md:hidden w-9 h-9 flex items-center justify-center rounded shrink-0"
               style={{ color: "#d4a843", border: "1px solid #2a2830", background: "#1a191f", fontSize: "1.1rem" }}
               onClick={() => setSidebarOpen(true)}>☰</button>
+            <span
+              className="text-xs px-2 py-1 rounded"
+              role="status"
+              style={{
+                color: syncStatus === "synced" ? "#4ade80" : syncStatus === "saving" ? "#d4a843" : "#f87171",
+                border: `1px solid ${syncStatus === "synced" ? "#4ade8044" : syncStatus === "saving" ? "#d4a84344" : "#f8717144"}`,
+              }}
+            >
+              {syncStatus === "loading" ? "Loading…" :
+                syncStatus === "synced" ? "Synced" :
+                  syncStatus === "saving" ? "Saving…" :
+                    syncStatus === "offline" ? "Offline — saved locally" : "Sync failed — saved locally"}
+            </span>
             <div className="flex-1" />
             {selectedTypeId && (
               <div className="flex items-center gap-2 flex-wrap">
