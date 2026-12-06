@@ -198,7 +198,7 @@ function saveToLocalStore(data: AppData, updatedAt: string): Promise<void> {
 
 async function loadFromServer(): Promise<ServerLoadResult> {
   try {
-    const res = await fetch(API);
+    const res = await fetch(`${API}?summary=1`);
     if (!res.ok) {
       console.error(`Server load failed: ${res.status}`);
       return { available: false };
@@ -209,9 +209,15 @@ async function loadFromServer(): Promise<ServerLoadResult> {
       console.error("Server returned invalid collection data");
       return { available: false };
     }
+    const dataWithLazyCovers: AppData = {
+      ...appData,
+      items: appData.items.map((item) => item.cover.startsWith("/api/items/")
+        ? { ...item, cover: `${API_ORIGIN}${item.cover}` }
+        : item),
+    };
     return {
       available: true,
-      data: { ...appData, updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : undefined },
+      data: { ...dataWithLazyCovers, updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : undefined },
     };
   } catch (error) {
     console.error("Could not load collection data from server", error);
@@ -1357,12 +1363,11 @@ export default function App() {
     baseSnapshotRef.current = { types, folders, items };
     latestSnapshotRef.current = { types, folders, items };
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    void saveToLocalStore({ types, folders, items }, localUpdatedAtRef.current).then(() => {
-      saveTimer.current = setTimeout(() => {
-        const latest = latestSnapshotRef.current;
-        if (latest && syncEnabledRef.current) runSave(latest.types, latest.folders, latest.items);
-      }, 800);
-    });
+    void saveToLocalStore({ types, folders, items }, localUpdatedAtRef.current);
+    saveTimer.current = setTimeout(() => {
+      const latest = latestSnapshotRef.current;
+      if (latest && syncEnabledRef.current) runSave(latest.types, latest.folders, latest.items);
+    }, 800);
   }, [types, folders, items, loaded, runSave]);
 
   // navigation

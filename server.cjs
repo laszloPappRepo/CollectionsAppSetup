@@ -146,11 +146,35 @@ app.get('/api/data', (req, res) => {
   try {
     const data = loadData()
     if (req.query.summary === '1') {
-      return res.json({ ...data, items: data.items.map(({ cover, ...item }) => item) })
+      return res.json({
+        ...data,
+        items: data.items.map(({ cover, ...item }) => ({
+          ...item,
+          cover: cover ? `/api/items/${encodeURIComponent(item.id)}/cover` : '',
+        })),
+      })
     }
     res.json(data)
   } catch (e) {
     res.status(500).json({ error: 'Collection data could not be read' })
+  }
+})
+
+app.get('/api/items/:id/cover', (req, res) => {
+  try {
+    const file = itemPath(req.params.id)
+    if (!fs.existsSync(file)) return res.sendStatus(404)
+    const { cover } = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (typeof cover !== 'string' || !cover) return res.sendStatus(404)
+    if (/^https?:\/\//i.test(cover)) return res.redirect(302, cover)
+    const match = cover.match(/^data:([^;,]+)(;base64)?,(.*)$/s)
+    if (!match) return res.sendStatus(404)
+    const image = match[2] ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]))
+    res.setHeader('Content-Type', match[1])
+    res.setHeader('Cache-Control', 'private, max-age=60')
+    res.send(image)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
   }
 })
 
@@ -181,7 +205,11 @@ app.put('/api/items/:id', (req, res) => {
   try {
     const file = itemPath(req.params.id)
     const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
-    saveItem({ ...previous, ...req.body, id: req.params.id })
+    const item = { ...previous, ...req.body, id: req.params.id }
+    if (typeof req.body.cover === 'string' && req.body.cover.endsWith(`/api/items/${encodeURIComponent(req.params.id)}/cover`)) {
+      item.cover = previous.cover || ''
+    }
+    saveItem(item)
     touchMetadata()
     scheduleGDriveBackup()
     res.json({ ok: true })
@@ -204,6 +232,12 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'dist', 'index.html'))
 })
 
-app.listen(PORT, HOST, () => {
-  console.log(`Collections running on http://${HOST}:${PORT}`)
-})
+function startServer(port = PORT, host = HOST) {
+  return app.listen(port, host, () => {
+    console.log(`Collections running on http://${host}:${port}`)
+  })
+}
+
+if (require.main === module) startServer()
+
+module.exports = { startServer }
