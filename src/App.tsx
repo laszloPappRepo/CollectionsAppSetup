@@ -105,41 +105,116 @@ const API_ORIGIN = import.meta.env.DEV ? "http://127.0.0.1:8444" : "";
 const API = `${API_ORIGIN}/api/data`;
 const apiUrl = (path: string) => `${API_ORIGIN}${path}`;
 const LOCAL_STORAGE_KEY = "collections-app-data";
+const LOCAL_DB_NAME = "collections-app-storage";
+const LOCAL_DB_STORE = "snapshots";
+let localWriteQueue: Promise<void> = Promise.resolve();
 
 type AppData = { types: CollectionType[]; folders: Folder[]; items: MediaItem[] };
+type SavedAppData = AppData & { updatedAt?: string };
+type ServerLoadResult = { available: true; data: SavedAppData } | { available: false };
 
-function loadFromLocalStorage(): AppData | null {
+function parseAppData(value: unknown): AppData | null {
+  if (!value || typeof value !== "object") return null;
+  const data = value as Partial<AppData>;
+  if (!Array.isArray(data.types) || !Array.isArray(data.folders) || !Array.isArray(data.items)) return null;
+  return { types: data.types, folders: data.folders, items: data.items };
+}
+
+function openLocalDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = window.indexedDB.open(LOCAL_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(LOCAL_DB_STORE)) {
+        request.result.createObjectStore(LOCAL_DB_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Could not open local database"));
+  });
+}
+
+async function loadFromLocalStore(): Promise<SavedAppData | null> {
+  try {
+    if ("indexedDB" in window) {
+      const db = await openLocalDatabase();
+      const saved = await new Promise<unknown>((resolve, reject) => {
+        const request = db.transaction(LOCAL_DB_STORE, "readonly").objectStore(LOCAL_DB_STORE).get(LOCAL_STORAGE_KEY);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error ?? new Error("Could not read local database"));
+      });
+      db.close();
+      if (saved && typeof saved === "object" && "data" in saved) {
+        const entry = saved as { data: unknown; updatedAt?: unknown };
+        const data = parseAppData(entry.data);
+        if (data) return { ...data, updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : undefined };
+      }
+    }
+  } catch {
+    // Continue with the legacy browser cache if IndexedDB is unavailable.
+  }
   try {
     const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
     if (!raw) return null;
-    const data = JSON.parse(raw) as Partial<AppData>;
-    if (!Array.isArray(data.types) || !Array.isArray(data.folders) || !Array.isArray(data.items)) return null;
-    return { types: data.types, folders: data.folders, items: data.items };
+    const saved = JSON.parse(raw) as unknown;
+    const data = parseAppData(saved);
+    const updatedAt = saved && typeof saved === "object" && "updatedAt" in saved &&
+      typeof saved.updatedAt === "string" ? saved.updatedAt : undefined;
+    return data ? { ...data, updatedAt } : null;
   } catch {
     return null;
   }
 }
 
-function saveToLocalStorage(data: AppData) {
-  try {
-    const lightweightData = {
-      ...data,
-      items: data.items.map(({ cover: _cover, ...item }) => item),
-    };
-    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(lightweightData));
-  } catch {
-    // Browser storage can be unavailable or full; server sync remains available.
-  }
+function saveToLocalStore(data: AppData, updatedAt: string): Promise<void> {
+  const write = async () => {
+    try {
+      if ("indexedDB" in window) {
+        const db = await openLocalDatabase();
+        await new Promise<void>((resolve, reject) => {
+          const transaction = db.transaction(LOCAL_DB_STORE, "readwrite");
+          transaction.objectStore(LOCAL_DB_STORE).put({ data, updatedAt }, LOCAL_STORAGE_KEY);
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error ?? new Error("Could not save local database"));
+          transaction.onabort = () => reject(transaction.error ?? new Error("Local database save was aborted"));
+        });
+        db.close();
+        return;
+      }
+    } catch (error) {
+      console.warn("IndexedDB cache save failed; falling back to localStorage", error);
+    }
+    try {
+      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({ ...data, updatedAt }));
+    } catch (error) {
+      console.error("Local cache save failed; server sync is still enabled", error);
+    }
+  };
+  const queuedWrite = localWriteQueue.then(write, write);
+  localWriteQueue = queuedWrite.catch(() => {});
+  return queuedWrite;
 }
 
-async function loadFromServer(): Promise<AppData | null> {
+async function loadFromServer(): Promise<ServerLoadResult> {
   try {
-    const res = await fetch(`${API}?summary=1`);
-    if (!res.ok) return null;
+    const res = await fetch(API);
+    if (!res.ok) {
+      console.error(`Server load failed: ${res.status}`);
+      return { available: false };
+    }
     const data = await res.json();
-    if (!data.types?.length && !data.folders?.length && !data.items?.length) return null;
-    return data;
-  } catch { return null; }
+    const appData = parseAppData(data);
+    if (!appData) {
+      console.error("Server returned invalid collection data");
+      return { available: false };
+    }
+    return {
+      available: true,
+      data: { ...appData, updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : undefined },
+    };
+  } catch (error) {
+    console.error("Could not load collection data from server", error);
+    return { available: false };
+  }
 }
 
 // `changedItems` should only contain items that actually changed since the
@@ -177,7 +252,10 @@ async function saveToServer(types: CollectionType[], folders: Folder[], changedI
     }
     return true;
   }
-  catch { /* offline — data remains in the current app state */ return false; }
+  catch (error) {
+    console.error("Server save failed; the latest data is retained in the local cache", error);
+    return false;
+  }
 }
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -1134,24 +1212,43 @@ export default function App() {
   const [folders, setFolders] = useState<Folder[]>(INITIAL_FOLDERS);
   const [items, setItems] = useState<MediaItem[]>(INITIAL_ITEMS);
   const [loaded, setLoaded] = useState(false);
+  const syncEnabledRef = useRef(false);
+  const offlineDirtyRef = useRef(false);
+  const baseSnapshotRef = useRef<{ types: CollectionType[]; folders: Folder[]; items: MediaItem[] } | null>(null);
+  const localSnapshotRef = useRef<SavedAppData | null>(null);
+  const localUpdatedAtRef = useRef(new Date().toISOString());
   // Snapshot of what the server currently holds, keyed by item id. Used to
   // diff against the latest state so a save only sends items that actually
   // changed (see `runSave`) instead of resending the entire collection.
   const lastSyncedItemsRef = useRef<Map<string, MediaItem> | null>(null);
   const lastSyncedMetaRef = useRef<{ types: CollectionType[]; folders: Folder[] } | null>(null);
+  const latestSnapshotRef = useRef<{ types: CollectionType[]; folders: Folder[]; items: MediaItem[] } | null>(null);
+  const saveRetryCountRef = useRef(0);
 
   // load from server on mount
   useEffect(() => {
-    loadFromServer().then((data) => {
-      const savedData = data ?? loadFromLocalStorage();
+    Promise.all([loadFromServer(), loadFromLocalStore()]).then(([serverResult, localData]) => {
+      localSnapshotRef.current = localData;
+      const data = serverResult.available ? serverResult.data : null;
+      const localIsNewer = Boolean(
+        localData?.updatedAt &&
+        (!data?.updatedAt || Date.parse(localData.updatedAt) > Date.parse(data.updatedAt)),
+      );
+      const serverHasData = Boolean(data && (data.types.length || data.folders.length || data.items.length));
+      const savedData = localIsNewer ? localData : serverHasData ? data : localData;
+      localUpdatedAtRef.current = savedData?.updatedAt ?? new Date().toISOString();
+      syncEnabledRef.current = serverResult.available;
+      if (data) {
+        lastSyncedItemsRef.current = new Map(data.items.map((item) => [item.id, item]));
+        lastSyncedMetaRef.current = { types: data.types, folders: data.folders };
+      }
       if (savedData) {
+        baseSnapshotRef.current = { types: savedData.types, folders: savedData.folders, items: savedData.items };
         setTypes(savedData.types);
         setFolders(savedData.folders);
         setItems(savedData.items);
-        if (data) {
-          lastSyncedItemsRef.current = new Map(data.items.map((item) => [item.id, item]));
-          lastSyncedMetaRef.current = { types: data.types, folders: data.folders };
-        }
+      } else {
+        baseSnapshotRef.current = { types: INITIAL_TYPES, folders: INITIAL_FOLDERS, items: INITIAL_ITEMS };
       }
       setLoaded(true);
     });
@@ -1169,6 +1266,7 @@ export default function App() {
   const savingRef = useRef(false);
   const pendingSaveRef = useRef<{ types: CollectionType[]; folders: Folder[]; items: MediaItem[] } | null>(null);
   const runSave = useCallback((t: CollectionType[], f: Folder[], i: MediaItem[]) => {
+    if (!syncEnabledRef.current) return;
     if (savingRef.current) {
       pendingSaveRef.current = { types: t, folders: f, items: i };
       return;
@@ -1186,8 +1284,12 @@ export default function App() {
     const deletedIds = lastItems
       ? [...lastItems.keys()].filter((id) => !currentIds.has(id))
       : [];
+    let succeeded = false;
     saveToServer(t, f, changedItems, deletedIds, syncMeta).then((saved) => {
       if (saved) {
+        succeeded = true;
+        saveRetryCountRef.current = 0;
+        offlineDirtyRef.current = false;
         lastSyncedItemsRef.current = new Map(i.map((item) => [item.id, item]));
         lastSyncedMetaRef.current = { types: t, folders: f };
       }
@@ -1197,16 +1299,68 @@ export default function App() {
       if (pending) {
         pendingSaveRef.current = null;
         runSave(pending.types, pending.folders, pending.items);
+      } else if (!succeeded) {
+        const delay = Math.min(60_000, 1_000 * (2 ** Math.min(saveRetryCountRef.current, 6)));
+        saveRetryCountRef.current += 1;
+        window.setTimeout(() => {
+          const latest = latestSnapshotRef.current;
+          if (latest) runSave(latest.types, latest.folders, latest.items);
+        }, delay);
       }
     });
   }, []);
+
   useEffect(() => {
     if (!loaded) return;
-    saveToLocalStorage({ types, folders, items });
+    const timer = window.setInterval(() => {
+      if (syncEnabledRef.current) return;
+      void loadFromServer().then(async (result) => {
+        if (!result.available) return;
+        const serverData = result.data;
+        const localData = await loadFromLocalStore();
+        localSnapshotRef.current = localData;
+        const localIsNewer = Boolean(
+          localData?.updatedAt &&
+          (!serverData.updatedAt || Date.parse(localData.updatedAt) > Date.parse(serverData.updatedAt)),
+        );
+        const serverIsUninitialized = !serverData.updatedAt &&
+          !serverData.types.length && !serverData.folders.length && !serverData.items.length;
+        const useLocalData = offlineDirtyRef.current || localIsNewer || serverIsUninitialized;
+        lastSyncedItemsRef.current = new Map(serverData.items.map((item) => [item.id, item]));
+        lastSyncedMetaRef.current = { types: serverData.types, folders: serverData.folders };
+        syncEnabledRef.current = true;
+        if (useLocalData) {
+          const latest = latestSnapshotRef.current;
+          if (latest) runSave(latest.types, latest.folders, latest.items);
+          return;
+        }
+        localUpdatedAtRef.current = serverData.updatedAt ?? new Date().toISOString();
+        baseSnapshotRef.current = { types: serverData.types, folders: serverData.folders, items: serverData.items };
+        offlineDirtyRef.current = false;
+        setTypes(serverData.types);
+        setFolders(serverData.folders);
+        setItems(serverData.items);
+      });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [loaded, runSave]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    const base = baseSnapshotRef.current;
+    if (base && (types !== base.types || folders !== base.folders || items !== base.items)) {
+      offlineDirtyRef.current = true;
+      localUpdatedAtRef.current = new Date().toISOString();
+    }
+    baseSnapshotRef.current = { types, folders, items };
+    latestSnapshotRef.current = { types, folders, items };
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      runSave(types, folders, items);
-    }, 800);
+    void saveToLocalStore({ types, folders, items }, localUpdatedAtRef.current).then(() => {
+      saveTimer.current = setTimeout(() => {
+        const latest = latestSnapshotRef.current;
+        if (latest && syncEnabledRef.current) runSave(latest.types, latest.folders, latest.items);
+      }, 800);
+    });
   }, [types, folders, items, loaded, runSave]);
 
   // navigation

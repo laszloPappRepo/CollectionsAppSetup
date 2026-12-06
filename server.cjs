@@ -36,12 +36,15 @@ function loadData() {
         ? fs.readdirSync(ITEMS_DIR).filter((name) => name.endsWith('.json'))
             .map((name) => JSON.parse(fs.readFileSync(path.join(ITEMS_DIR, name), 'utf8')))
         : []
-      return normalizeData({ types: metadata.types || [], folders: metadata.folders || [], items })
+      return normalizeData({ types: metadata.types || [], folders: metadata.folders || [], items, updatedAt: metadata.updatedAt })
     }
     if (!fs.existsSync(DATA_FILE)) return { types: [], folders: [], items: [] }
     return normalizeData(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')))
   }
-  catch { return { types: [], folders: [], items: [] } }
+  catch (error) {
+    console.error('[storage] failed to read collection data:', error)
+    throw error
+  }
 }
 
 // Older exports contain item files whose folder records were not included in
@@ -50,12 +53,13 @@ function normalizeData(data) {
   const types = Array.isArray(data.types) ? [...data.types] : []
   const folders = Array.isArray(data.folders) ? [...data.folders] : []
   const items = Array.isArray(data.items) ? data.items : []
+  const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined
   const knownFolderIds = new Set(folders.map((folder) => folder.id))
   const missingFolderIds = [...new Set(items
     .map((item) => item.folderId)
     .filter((folderId) => typeof folderId === 'string' && !knownFolderIds.has(folderId)))]
 
-  if (missingFolderIds.length === 0) return { types, folders, items }
+  if (missingFolderIds.length === 0) return { types, folders, items, updatedAt }
 
   const importedTypeId = 'imported-collections'
   if (!types.some((type) => type.id === importedTypeId)) {
@@ -69,7 +73,7 @@ function normalizeData(data) {
       parentId: null,
     })
   }
-  return { types, folders, items }
+  return { types, folders, items, updatedAt }
 }
 
 const GDRIVE_BACKUP = process.env.GDRIVE_PATH ||
@@ -78,6 +82,18 @@ const GDRIVE_BACKUP = process.env.GDRIVE_PATH ||
 function saveData(data) {
   saveMetadata(data.types || [], data.folders || [])
   for (const item of data.items || []) saveItem(item)
+  touchMetadata()
+}
+
+function writeJsonAtomically(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tempFile = `${file}.${process.pid}.${Date.now()}.tmp`
+  try {
+    fs.writeFileSync(tempFile, JSON.stringify(value, null, 2), 'utf8')
+    fs.renameSync(tempFile, file)
+  } finally {
+    if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile)
+  }
 }
 
 function itemPath(id) {
@@ -87,12 +103,23 @@ function itemPath(id) {
 
 function saveItem(item) {
   fs.mkdirSync(ITEMS_DIR, { recursive: true })
-  fs.writeFileSync(itemPath(item.id), JSON.stringify(item, null, 2), 'utf8')
+  writeJsonAtomically(itemPath(item.id), item)
 }
 
 function saveMetadata(types, folders) {
   fs.mkdirSync(STORAGE_DIR, { recursive: true })
-  fs.writeFileSync(META_FILE, JSON.stringify({ types, folders }, null, 2), 'utf8')
+  writeJsonAtomically(META_FILE, { types, folders, updatedAt: new Date().toISOString() })
+}
+
+function touchMetadata() {
+  let metadata = { types: [], folders: [] }
+  if (fs.existsSync(META_FILE)) {
+    metadata = JSON.parse(fs.readFileSync(META_FILE, 'utf8'))
+  } else if (fs.existsSync(DATA_FILE)) {
+    const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))
+    metadata = { types: data.types || [], folders: data.folders || [] }
+  }
+  saveMetadata(metadata.types || [], metadata.folders || [])
 }
 
 let backupTimer = null
@@ -111,11 +138,15 @@ function scheduleGDriveBackup() {
 }
 
 app.get('/api/data', (req, res) => {
-  const data = loadData()
-  if (req.query.summary === '1') {
-    return res.json({ ...data, items: data.items.map(({ cover, ...item }) => item) })
+  try {
+    const data = loadData()
+    if (req.query.summary === '1') {
+      return res.json({ ...data, items: data.items.map(({ cover, ...item }) => item) })
+    }
+    res.json(data)
+  } catch (e) {
+    res.status(500).json({ error: 'Collection data could not be read' })
   }
-  res.json(data)
 })
 
 app.post('/api/data', (req, res) => {
@@ -146,6 +177,7 @@ app.put('/api/items/:id', (req, res) => {
     const file = itemPath(req.params.id)
     const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
     saveItem({ ...previous, ...req.body, id: req.params.id })
+    touchMetadata()
     scheduleGDriveBackup()
     res.json({ ok: true })
   }
@@ -156,6 +188,7 @@ app.delete('/api/items/:id', (req, res) => {
   try {
     const file = itemPath(req.params.id)
     if (fs.existsSync(file)) fs.unlinkSync(file)
+    touchMetadata()
     scheduleGDriveBackup()
     res.json({ ok: true })
   } catch (e) { res.status(500).json({ error: e.message }) }
