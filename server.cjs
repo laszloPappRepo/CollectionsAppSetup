@@ -10,6 +10,7 @@ const DEFAULT_STORAGE_DIR = path.join(__dirname, 'collections-data')
 const STORAGE_DIR = process.env.COLLECTIONS_DATA_DIR || DEFAULT_STORAGE_DIR
 const META_FILE = path.join(STORAGE_DIR, 'metadata.json')
 const ITEMS_DIR = path.join(STORAGE_DIR, 'items')
+const SUMMARY_CACHE_FILE = path.join(STORAGE_DIR, 'summary-cache.json')
 
 if (STORAGE_DIR !== DEFAULT_STORAGE_DIR && !fs.existsSync(STORAGE_DIR) && fs.existsSync(DEFAULT_STORAGE_DIR)) {
   fs.cpSync(DEFAULT_STORAGE_DIR, STORAGE_DIR, { recursive: true })
@@ -101,6 +102,104 @@ function writeJsonAtomically(file, value) {
   }
 }
 
+function summarizeItem(item) {
+  const { cover, ...summary } = item
+  return { ...summary, hasCover: Boolean(cover) }
+}
+
+let summaryCache = null
+let summaryCacheWriteTimer = null
+let summaryLoadPromise = null
+
+function updateSummaryCache(update) {
+  if (!summaryCache) return
+  try {
+    update(summaryCache)
+    const metadata = fs.existsSync(META_FILE)
+      ? JSON.parse(fs.readFileSync(META_FILE, 'utf8'))
+      : {}
+    summaryCache.updatedAt = metadata.updatedAt
+    if (summaryCacheWriteTimer) clearTimeout(summaryCacheWriteTimer)
+    summaryCacheWriteTimer = setTimeout(() => {
+      try {
+        writeJsonAtomically(SUMMARY_CACHE_FILE, summaryCache)
+      } catch (error) {
+        console.error('[storage] could not persist summary cache; it will be rebuilt after restart:', error)
+      }
+    }, 500)
+  } catch (error) {
+    console.error('[storage] summary cache update failed; it will be rebuilt on next load:', error)
+    summaryCache = null
+  }
+}
+
+function loadSummaryData() {
+  if (summaryCache) return Promise.resolve(summaryCache)
+  if (!summaryLoadPromise) {
+    summaryLoadPromise = buildSummaryData().finally(() => { summaryLoadPromise = null })
+  }
+  return summaryLoadPromise
+}
+
+async function buildSummaryData() {
+  const metadata = fs.existsSync(META_FILE)
+    ? JSON.parse(fs.readFileSync(META_FILE, 'utf8'))
+    : null
+  const itemCount = fs.existsSync(ITEMS_DIR)
+    ? fs.readdirSync(ITEMS_DIR).filter((name) => name.endsWith('.json')).length
+    : 0
+
+  if (metadata && fs.existsSync(SUMMARY_CACHE_FILE)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(SUMMARY_CACHE_FILE, 'utf8'))
+      if (cached.updatedAt === metadata.updatedAt &&
+          Array.isArray(cached.types) &&
+          Array.isArray(cached.folders) &&
+          Array.isArray(cached.items) &&
+          cached.items.length === itemCount) {
+        summaryCache = cached
+        return cached
+      }
+    } catch (error) {
+      console.error('[storage] summary cache is invalid; rebuilding:', error)
+    }
+  }
+
+  let summary
+  if (metadata) {
+    const itemFiles = fs.existsSync(ITEMS_DIR)
+      ? (await fs.promises.readdir(ITEMS_DIR)).filter((name) => name.endsWith('.json'))
+      : []
+    const items = []
+    for (const name of itemFiles) {
+      const item = JSON.parse(await fs.promises.readFile(path.join(ITEMS_DIR, name), 'utf8'))
+      items.push(summarizeItem(item))
+    }
+    const latestMetadata = JSON.parse(await fs.promises.readFile(META_FILE, 'utf8'))
+    const latestItemCount = (await fs.promises.readdir(ITEMS_DIR)).filter((name) => name.endsWith('.json')).length
+    if (latestMetadata.updatedAt !== metadata.updatedAt || latestItemCount !== itemFiles.length) {
+      throw new Error('Collection changed during summary generation; retry the request')
+    }
+    summary = normalizeData({
+      types: metadata.types || [],
+      folders: metadata.folders || [],
+      items,
+      updatedAt: metadata.updatedAt,
+    })
+  } else {
+    const data = loadData()
+    summary = {
+      types: data.types,
+      folders: data.folders,
+      items: data.items.map(summarizeItem),
+      updatedAt: data.updatedAt,
+    }
+  }
+  summaryCache = summary
+  writeJsonAtomically(SUMMARY_CACHE_FILE, summary)
+  return summary
+}
+
 function itemPath(id) {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('Invalid item id')
   return path.join(ITEMS_DIR, `${id}.json`)
@@ -109,11 +208,21 @@ function itemPath(id) {
 function saveItem(item) {
   fs.mkdirSync(ITEMS_DIR, { recursive: true })
   writeJsonAtomically(itemPath(item.id), item)
+  updateSummaryCache((cache) => {
+    const index = cache.items.findIndex((entry) => entry.id === item.id)
+    const summary = summarizeItem(item)
+    if (index < 0) cache.items.push(summary)
+    else cache.items[index] = summary
+  })
 }
 
 function saveMetadata(types, folders) {
   fs.mkdirSync(STORAGE_DIR, { recursive: true })
   writeJsonAtomically(META_FILE, { types, folders, updatedAt: new Date().toISOString() })
+  updateSummaryCache((cache) => {
+    cache.types = types
+    cache.folders = folders
+  })
 }
 
 function touchMetadata() {
@@ -142,20 +251,22 @@ function scheduleGDriveBackup() {
   }, 5000)
 }
 
-app.get('/api/data', (req, res) => {
+app.get('/api/data', async (req, res) => {
   try {
-    const data = loadData()
     if (req.query.summary === '1') {
+      const data = await loadSummaryData()
       return res.json({
         ...data,
-        items: data.items.map(({ cover, ...item }) => ({
+        items: data.items.map(({ hasCover, ...item }) => ({
           ...item,
-          cover: cover ? `/api/items/${encodeURIComponent(item.id)}/cover` : '',
+          cover: hasCover ? `/api/items/${encodeURIComponent(item.id)}/cover` : '',
         })),
       })
     }
+    const data = loadData()
     res.json(data)
   } catch (e) {
+    console.error('[storage] failed to serve collection data:', e)
     res.status(500).json({ error: 'Collection data could not be read' })
   }
 })
@@ -236,6 +347,9 @@ app.delete('/api/items/:id', (req, res) => {
   try {
     const file = itemPath(req.params.id)
     if (fs.existsSync(file)) fs.unlinkSync(file)
+    updateSummaryCache((cache) => {
+      cache.items = cache.items.filter((item) => item.id !== req.params.id)
+    })
     touchMetadata()
     scheduleGDriveBackup()
     res.json({ ok: true })

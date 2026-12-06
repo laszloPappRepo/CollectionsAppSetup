@@ -122,6 +122,27 @@ function parseAppData(value: unknown): AppData | null {
   return { types: data.types, folders: data.folders, items: data.items };
 }
 
+function mergeLocalEdits(serverData: AppData, baseline: AppData, current: AppData): AppData {
+  const baselineItems = new Map(baseline.items.map((item) => [item.id, item]));
+  const mergedItems = new Map(serverData.items.map((item) => [item.id, item]));
+  const currentItems = new Map(current.items.map((item) => [item.id, item]));
+
+  for (const [id, original] of baselineItems) {
+    const edited = currentItems.get(id);
+    if (!edited) mergedItems.delete(id);
+    else if (edited !== original) mergedItems.set(id, edited);
+  }
+  for (const [id, item] of currentItems) {
+    if (!baselineItems.has(id)) mergedItems.set(id, item);
+  }
+
+  return {
+    types: current.types === baseline.types ? serverData.types : current.types,
+    folders: current.folders === baseline.folders ? serverData.folders : current.folders,
+    items: [...mergedItems.values()],
+  };
+}
+
 function openLocalDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = window.indexedDB.open(LOCAL_DB_NAME, 1);
@@ -1039,7 +1060,7 @@ function MediaCard({ item, onEdit, onDelete }: { item: MediaItem; onEdit: () => 
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <div className="relative overflow-hidden cursor-zoom-in" style={{ background: "#1a191f", paddingBottom: "148%" }}
         onClick={() => setLightbox(true)}>
-        <img src={imgSrc}
+        <img src={imgSrc} loading="lazy" decoding="async"
           alt={item.title} className="absolute inset-0 w-full h-full object-contain transition-transform duration-500 group-hover:scale-105" />
         <div className="absolute inset-0 transition-opacity duration-200"
           style={{ background: "linear-gradient(to top, rgba(13,13,16,0.95) 0%, rgba(13,13,16,0.3) 50%, transparent 100%)", opacity: hover ? 1 : 0.6 }} />
@@ -1221,9 +1242,11 @@ export default function App() {
   const [items, setItems] = useState<MediaItem[]>(INITIAL_ITEMS);
   const [loaded, setLoaded] = useState(false);
   const syncEnabledRef = useRef(false);
+  const serverLoadInProgressRef = useRef(true);
   const offlineDirtyRef = useRef(false);
   const baseSnapshotRef = useRef<{ types: CollectionType[]; folders: Folder[]; items: MediaItem[] } | null>(null);
   const localSnapshotRef = useRef<SavedAppData | null>(null);
+  const startupBaselineRef = useRef<AppData | null>(null);
   const localUpdatedAtRef = useRef(new Date().toISOString());
   // Snapshot of what the server currently holds, keyed by item id. Used to
   // diff against the latest state so a save only sends items that actually
@@ -1235,9 +1258,41 @@ export default function App() {
 
   // load from server on mount
   useEffect(() => {
-    Promise.all([loadFromServer(), loadFromLocalStore()]).then(([serverResult, localData]) => {
+    const initialize = async () => {
+      const localData = await loadFromLocalStore();
       localSnapshotRef.current = localData;
+      if (localData) {
+        startupBaselineRef.current = localData;
+        localUpdatedAtRef.current = localData.updatedAt ?? new Date().toISOString();
+        baseSnapshotRef.current = { types: localData.types, folders: localData.folders, items: localData.items };
+        setTypes(localData.types);
+        setFolders(localData.folders);
+        setItems(localData.items);
+        setLoaded(true);
+      }
+
+      const serverResult = await loadFromServer();
+      serverLoadInProgressRef.current = false;
       const data = serverResult.available ? serverResult.data : null;
+      syncEnabledRef.current = serverResult.available;
+      if (data) {
+        lastSyncedItemsRef.current = new Map(data.items.map((item) => [item.id, item]));
+        lastSyncedMetaRef.current = { types: data.types, folders: data.folders };
+      }
+      if (offlineDirtyRef.current) {
+        const latest = latestSnapshotRef.current;
+        const baseline = startupBaselineRef.current;
+        if (latest && baseline && data) {
+          const merged = mergeLocalEdits(data, baseline, latest);
+          baseSnapshotRef.current = data;
+          setTypes(merged.types);
+          setFolders(merged.folders);
+          setItems(merged.items);
+          if (serverResult.available) runSave(merged.types, merged.folders, merged.items);
+        }
+        setLoaded(true);
+        return;
+      }
       const localIsNewer = Boolean(
         localData?.updatedAt &&
         (!data?.updatedAt || Date.parse(localData.updatedAt) > Date.parse(data.updatedAt)),
@@ -1245,11 +1300,7 @@ export default function App() {
       const serverHasData = Boolean(data && (data.types.length || data.folders.length || data.items.length));
       const savedData = localIsNewer ? localData : serverHasData ? data : localData;
       localUpdatedAtRef.current = savedData?.updatedAt ?? new Date().toISOString();
-      syncEnabledRef.current = serverResult.available;
-      if (data) {
-        lastSyncedItemsRef.current = new Map(data.items.map((item) => [item.id, item]));
-        lastSyncedMetaRef.current = { types: data.types, folders: data.folders };
-      }
+      startupBaselineRef.current = savedData ?? { types: INITIAL_TYPES, folders: INITIAL_FOLDERS, items: INITIAL_ITEMS };
       if (savedData) {
         baseSnapshotRef.current = { types: savedData.types, folders: savedData.folders, items: savedData.items };
         setTypes(savedData.types);
@@ -1258,6 +1309,11 @@ export default function App() {
       } else {
         baseSnapshotRef.current = { types: INITIAL_TYPES, folders: INITIAL_FOLDERS, items: INITIAL_ITEMS };
       }
+      setLoaded(true);
+    };
+    void initialize().catch((error) => {
+      serverLoadInProgressRef.current = false;
+      console.error("Could not initialize collection data", error);
       setLoaded(true);
     });
   }, []);
@@ -1321,7 +1377,8 @@ export default function App() {
   useEffect(() => {
     if (!loaded) return;
     const timer = window.setInterval(() => {
-      if (syncEnabledRef.current) return;
+      if (syncEnabledRef.current || serverLoadInProgressRef.current) return;
+      serverLoadInProgressRef.current = true;
       void loadFromServer().then(async (result) => {
         if (!result.available) return;
         const serverData = result.data;
@@ -1339,7 +1396,17 @@ export default function App() {
         syncEnabledRef.current = true;
         if (useLocalData) {
           const latest = latestSnapshotRef.current;
-          if (latest) runSave(latest.types, latest.folders, latest.items);
+          const baseline = startupBaselineRef.current;
+          if (offlineDirtyRef.current && latest && baseline) {
+            const merged = mergeLocalEdits(serverData, baseline, latest);
+            baseSnapshotRef.current = serverData;
+            setTypes(merged.types);
+            setFolders(merged.folders);
+            setItems(merged.items);
+            runSave(merged.types, merged.folders, merged.items);
+          } else if (latest) {
+            runSave(latest.types, latest.folders, latest.items);
+          }
           return;
         }
         localUpdatedAtRef.current = serverData.updatedAt ?? new Date().toISOString();
@@ -1348,7 +1415,7 @@ export default function App() {
         setTypes(serverData.types);
         setFolders(serverData.folders);
         setItems(serverData.items);
-      });
+      }).finally(() => { serverLoadInProgressRef.current = false; });
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [loaded, runSave]);
@@ -1425,31 +1492,10 @@ export default function App() {
     }).sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
   }, [selectedFolderId, items, statusFilter, search]);
 
-  // Covers are the large part of the collection export. Load them only for
-  // cards that are currently visible instead of blocking startup on every item.
-  const loadedCoverIds = useRef(new Set<string>());
-  const loadingCoverIds = useRef(new Set<string>());
+  const [visibleItemLimit, setVisibleItemLimit] = useState(120);
   useEffect(() => {
-    if (!selectedFolderId) return;
-    for (const item of visibleItems) {
-      if (item.cover || loadedCoverIds.current.has(item.id) || loadingCoverIds.current.has(item.id)) continue;
-      loadingCoverIds.current.add(item.id);
-      fetch(apiUrl(`/api/items/${encodeURIComponent(item.id)}`))
-        .then((response) => response.ok ? response.json() : null)
-        .then((fullItem) => {
-          if (fullItem?.cover) {
-            setItems((current) => current.map((candidate) => candidate.id === item.id
-              ? { ...candidate, cover: fullItem.cover }
-              : candidate));
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          loadingCoverIds.current.delete(item.id);
-          loadedCoverIds.current.add(item.id);
-        });
-    }
-  }, [selectedFolderId, visibleItems]);
+    setVisibleItemLimit(120);
+  }, [selectedFolderId, statusFilter, search]);
 
   const totalItems = useMemo(() => items.length, [items]);
 
@@ -1895,12 +1941,21 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))" }}>
-                      {visibleItems.map((item) => (
+                      {visibleItems.slice(0, visibleItemLimit).map((item) => (
                         <MediaCard key={item.id} item={item}
                           onEdit={() => { void openEditItem(item); }}
                           onDelete={() => { setDeleteItemId(item.id); setModal("deleteItem"); }} />
                       ))}
                     </div>
+                  )}
+                  {visibleItemLimit < visibleItems.length && (
+                    <button
+                      onClick={() => setVisibleItemLimit((limit) => limit + 120)}
+                      className="mt-4 px-4 py-2 rounded text-sm"
+                      style={{ background: "#1e1c24", color: "#d4a843", border: "1px solid #2a2830" }}
+                    >
+                      Load more ({visibleItems.length - visibleItemLimit} remaining)
+                    </button>
                   )}
                 </div>
               )}
