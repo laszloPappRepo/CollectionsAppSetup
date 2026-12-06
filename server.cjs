@@ -160,6 +160,21 @@ app.get('/api/data', (req, res) => {
   }
 })
 
+app.get('/api/health', (req, res) => {
+  try {
+    const items = fs.existsSync(ITEMS_DIR)
+      ? fs.readdirSync(ITEMS_DIR).filter((name) => name.endsWith('.json')).length
+      : 0
+    let updatedAt
+    if (fs.existsSync(META_FILE)) {
+      updatedAt = JSON.parse(fs.readFileSync(META_FILE, 'utf8')).updatedAt
+    }
+    res.json({ ok: true, items, updatedAt })
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'Collection storage is not readable' })
+  }
+})
+
 app.get('/api/items/:id/cover', (req, res) => {
   try {
     const file = itemPath(req.params.id)
