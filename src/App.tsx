@@ -101,7 +101,9 @@ const EMOJI_OPTIONS = [
 
 // ─── API sync ────────────────────────────────────────────────────────────────
 
-const API_ORIGIN = import.meta.env.DEV ? "http://127.0.0.1:8444" : "";
+const API_ORIGIN = import.meta.env.DEV || window.location.protocol === "file:"
+  ? "http://127.0.0.1:8444"
+  : "";
 const API = `${API_ORIGIN}/api/data`;
 const apiUrl = (path: string) => `${API_ORIGIN}${path}`;
 const LOCAL_STORAGE_KEY = "collections-app-data";

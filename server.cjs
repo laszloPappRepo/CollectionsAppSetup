@@ -6,9 +6,14 @@ const app = express()
 const PORT = process.env.API_PORT || process.env.PORT || 8443
 const HOST = process.env.HOST || '0.0.0.0'
 const DATA_FILE = path.join(__dirname, 'collections-data.json')
-const STORAGE_DIR = path.join(__dirname, 'collections-data')
+const DEFAULT_STORAGE_DIR = path.join(__dirname, 'collections-data')
+const STORAGE_DIR = process.env.COLLECTIONS_DATA_DIR || DEFAULT_STORAGE_DIR
 const META_FILE = path.join(STORAGE_DIR, 'metadata.json')
 const ITEMS_DIR = path.join(STORAGE_DIR, 'items')
+
+if (STORAGE_DIR !== DEFAULT_STORAGE_DIR && !fs.existsSync(STORAGE_DIR) && fs.existsSync(DEFAULT_STORAGE_DIR)) {
+  fs.cpSync(DEFAULT_STORAGE_DIR, STORAGE_DIR, { recursive: true })
+}
 
 app.use(express.json({ limit: '100mb' }))
 
@@ -16,7 +21,7 @@ app.use(express.json({ limit: '100mb' }))
 // on :8444. Allow that browser origin without exposing the service remotely.
 app.use((req, res, next) => {
   const origin = req.headers.origin
-  if (origin === 'http://localhost:8443' || origin === 'http://127.0.0.1:8443') {
+  if (origin === 'http://localhost:8443' || origin === 'http://127.0.0.1:8443' || origin === 'null') {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
